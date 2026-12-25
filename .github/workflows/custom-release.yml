@@ -1,0 +1,108 @@
+name: Custom Branch Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch, tag, or commit to build (leave empty to use the branch selected above)'
+        required: false
+        type: string
+        default: ''
+      tag_name:
+        description: 'Release tag name (leave empty to auto-generate)'
+        required: false
+        type: string
+        default: ''
+      release_name:
+        description: 'Release title (leave empty to auto-generate)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-and-release:
+    name: Build, sign and release APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+          fetch-depth: 15
+
+      - uses: gradle/actions/wrapper-validation@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+          cache: "gradle"
+
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK with shared debug cert
+        uses: ilharp/sign-android-release@v2
+        id: sign
+        with:
+          releaseDir: app/build/outputs/apk/release
+          signingKey: ${{ secrets.ANDROID_SIGNING_KEY }}
+          keyAlias: ${{ secrets.ANDROID_KEY_ALIAS }}
+          keyStorePassword: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Rename signed APK
+        run: mv "${{ steps.sign.outputs.signedFile }}" "app-release.apk"
+
+      - name: Prepare release metadata
+        id: meta
+        env:
+          INPUT_BRANCH: ${{ inputs.branch }}
+          DEFAULT_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_NAME: ${{ inputs.release_name }}
+        run: |
+          TARGET_REF="${INPUT_BRANCH:-$DEFAULT_REF_NAME}"
+          TARGET_SLUG=$(echo "$TARGET_REF" | tr '/ ' '--' | tr -cd 'A-Za-z0-9._-')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
+          DATE_STR=$(date -u +'%Y.%m.%d')
+
+          TAG_NAME="${INPUT_TAG:-release-${TARGET_SLUG}-${DATE_STR}-${SHORT_SHA}}"
+          RELEASE_NAME="${INPUT_NAME:-LibreTube (${TARGET_REF}) ${DATE_STR} (${SHORT_SHA})}"
+
+          echo "target_ref=$TARGET_REF" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "release_name=$RELEASE_NAME" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "body<<EOF"
+            echo "Custom release build from branch/ref \`${TARGET_REF}\` at commit \`${SHORT_SHA}\`, signed with the shared debug certificate."
+            echo ""
+            echo "### Recent Commits"
+            git log -n 10 --pretty=format:"- %h %s"
+            echo ""
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          target_commitish: ${{ steps.meta.outputs.full_sha }}
+          name: ${{ steps.meta.outputs.release_name }}
+          body: ${{ steps.meta.outputs.body }}
+          files: app-release.apk
+          fail_on_unmatched_files: true
+          prerelease: ${{ inputs.prerelease }}
+          make_latest: ${{ !inputs.prerelease }}
